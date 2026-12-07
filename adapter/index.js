@@ -1295,6 +1295,11 @@ class ncadapter {
     async getMemberMap(gid, no_cache = false) {
         let gml = Bot[this.bot.uin].gml?.get(gid)
         if(no_cache) {
+            /** 没有该群缓存时先建好容器，否则拉取结果无处写入，仍会返回 undefined */
+            if (!(Bot[this.bot.uin].gml instanceof Map)) Bot[this.bot.uin].gml = new Map()
+            if (!(Bot[this.bot.uin].gml.get(gid) instanceof Map)) Bot[this.bot.uin].gml.set(gid, new Map())
+            if (!(Bot.gml instanceof Map)) Bot.gml = new Map()
+            if (!(Bot.gml.get(gid) instanceof Map)) Bot.gml.set(gid, new Map())
             let minfo = await this.napcat.get_group_member_list({ group_id: gid, no_cache })
             await Promise.all(minfo.map(i => {
                 let body = {
@@ -1824,6 +1829,7 @@ class ncadapter {
                     return
                 }
                 if(data.size == 0) return
+                if (!(Bot[i] instanceof Map)) Bot[i] = new Map()
                 Bot[this.bot.uin][i] = data
                 Bot[this.bot.uin][i].forEach((v, k) => {
                     Bot[i].set(k, v)
@@ -1831,11 +1837,14 @@ class ncadapter {
             }
             return Promise.resolve()
         }))
-        /** 缓存数据加载失败则直接从Napcat并发获取数据 */
+        /** 缓存数据加载失败或全局缓存缺失则直接从Napcat并发获取数据 */
         if (
             !Bot[this.bot.uin].fl?.size ||
             !Bot[this.bot.uin].gl?.size ||
-            !Bot[this.bot.uin].gml?.size
+            !Bot[this.bot.uin].gml?.size ||
+            !Bot.fl?.size ||
+            !Bot.gl?.size ||
+            !Bot.gml?.size
         ) {
             await Promise.allSettled([this.loadGroups(), this.loadFriends(), this.loadCookies()]);
         } else {
@@ -1891,12 +1900,21 @@ class ncadapter {
      */
     async loadGroups() {
         nccommon.debug(this.bot, '加载群列表、群成员列表...')
+        /** 部分宿主或适配场景下 Bot.gl / Bot.gml 可能不存在，先保证容器可用 */
+        if(!(Bot[this.bot.uin].gl instanceof Map)) Bot[this.bot.uin].gl = new Map()
+        if(!(Bot[this.bot.uin].gml instanceof Map)) Bot[this.bot.uin].gml = new Map()
+        if(!(Bot.gl instanceof Map)) Bot.gl = new Map()
+        if(!(Bot.gml instanceof Map)) Bot.gml = new Map()
         let groups = await this.napcat.get_group_list({ no_cache: true })
-        let _minfo = await Promise.all(groups.map(async (i) => {
+        /** 单个群的成员列表拉取失败不应中断所有群的缓存写入 */
+        let _minfo = await Promise.allSettled(groups.map(async (i) => {
             return await this.napcat.get_group_member_list({ group_id: i.group_id, no_cache: true })
         }))
-        /**剔除空数组 */
-        _minfo = _minfo.filter(subArray => subArray.length > 0);
+        _minfo.forEach((res) => {
+            if(res.status === 'rejected') nccommon.debug(this.bot, `获取群成员列表失败`, res.reason)
+        })
+        /**剔除失败或空数组 */
+        _minfo = _minfo.filter(res => res.status === 'fulfilled' && Array.isArray(res.value)).map(res => res.value).filter(subArray => subArray.length > 0);
         for (let i of groups) {
             /**群成员列表 */
             let memberInfo = _minfo.find(a => a[0].group_id == i.group_id )
@@ -1929,17 +1947,19 @@ class ncadapter {
                 admin_flag: false
             }
 
-            meInfo.shutup_time_me = meInfo.raw_info.shut_up_timestamp
-            if (meInfo.raw_info.role == 'admin') meInfo.admin_flag = true
+            if (meInfo.raw_info) {
+                meInfo.shutup_time_me = meInfo.raw_info.shut_up_timestamp
+                if (meInfo.raw_info.role == 'admin') meInfo.admin_flag = true
+            }
             let body = {
                 group_id: i.group_id,
                 group_name: i.group_name,
                 member_count: i.member_count,
                 max_member_count: i.max_member_count,
-                owner_id: (memberInfo.find((item) => item.role === 'owner')).user_id,
+                owner_id: memberInfo.find((item) => item.role === 'owner')?.user_id,
                 last_join_time: join_time,
                 last_sent_time: last_sent_time,
-                shutup_time_me: meInfo.shutup_time_me,
+                shutup_time_me: meInfo.shutup_time_me ?? 0,
                 shutup_time_whole,
                 admin_flag: meInfo.admin_flag,
                 update_time: 0,
@@ -1972,6 +1992,7 @@ class ncadapter {
     async loadFriends() {
         nccommon.debug(this.bot, `加载好友列表...`)
         if(!(Bot[this.bot.uin].fl instanceof Map)) Bot[this.bot.uin].fl = new Map()
+        if(!(Bot.fl instanceof Map)) Bot.fl = new Map()
         let friends = await this.napcat.get_friend_list({ no_cache: true })
         for (let i of friends) {
             let body = {
